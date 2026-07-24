@@ -4,79 +4,237 @@ import { Leaf, Camera, Search, RotateCcw, Sun, Moon, CheckCircle2, AlertTriangle
 /* =====================================================================
    LIVE ANALYSIS
    ---------------------------------------------------------------------
-   Sends the uploaded leaf photo to YOUR backend (/api/analyze — see
-   /leafreader-backend), which forwards it to Claude's vision model.
-   The API key stays on the server; the browser never sees it.
-   Returns the shape the UI expects:
-   { name, confidence, severity: "high"|"low", advisory: [...] }
+   Runs entirely IN THE BROWSER using TensorFlow.js — no API, no key,
+   no server, no rate limit. The model (a MobileNet-based classifier
+   trained on the 38-class PlantVillage dataset) is the same one used
+   by the "Plant AI" web app, featured in TensorFlow's own tfjs gallery:
+   https://github.com/tensorflow/tfjs/blob/master/GALLERY.md
+   https://github.com/Rishit-dagli/Greenathon-Plant-AI
+
+   It downloads once (cached by the browser after that) from public,
+   static hosting, then every later prediction happens 100% locally —
+   nothing about the photo ever leaves the device.
+
+   Requires the tfjs package:
+     npm install @tensorflow/tfjs
+
+   The model itself only returns a disease label + confidence score —
+   it doesn't write advice like an LLM would — so cleanLabel()/
+   buildAdvisory() below turn that label into the same shape the UI
+   expects: { name, confidence, severity: "high"|"low", advisory: [...] }
 ===================================================================== */
-async function analyzeLeaf(base64, mediaType) {
-  const res = await fetch("/api/analyze", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ base64, mediaType }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || "Analysis request failed.");
+import * as tf from "@tensorflow/tfjs";
+
+// Defaults to files hosted in YOUR OWN project's public/model/ folder —
+// run `node fetch-model.mjs` once to populate it (see that script for
+// details). This means production serves the model from your own domain,
+// with no dependency on any third-party server. You can override with
+// VITE_MODEL_URL / VITE_LABELS_URL if you'd rather point at a CDN you control.
+const MODEL_URL = import.meta.env.VITE_MODEL_URL || "/model/model.json";
+const LABELS_URL = import.meta.env.VITE_LABELS_URL || "/model/class_indices.json";
+
+// Loaded once and reused for every scan — this is what makes repeat
+// predictions instant and offline-capable after the first visit.
+let modelPromise = null;
+let labelsPromise = null;
+
+function getModel() {
+  if (!modelPromise) {
+    modelPromise = tf.loadLayersModel(MODEL_URL).catch((err) => {
+      modelPromise = null; // let the next attempt retry instead of caching a failure
+      throw new Error("Couldn't load the on-device model — check your internet connection and try again.");
+    });
   }
-  return res.json();
+  return modelPromise;
+}
+function getLabels() {
+  if (!labelsPromise) {
+    labelsPromise = fetch(LABELS_URL)
+      .then((r) => r.json())
+      .catch((err) => {
+        labelsPromise = null;
+        throw new Error("Couldn't load the disease label list — check your internet connection and try again.");
+      });
+  }
+  return labelsPromise;
+}
+
+function loadImageEl(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Couldn't read that image file."));
+    img.src = dataUrl;
+  });
+}
+
+// Model labels look like "Tomato___Late_blight" or "Corn_(maize)___Common_rust_".
+// Turn that into a friendly "Tomato — Late Blight" style name.
+function cleanLabel(raw) {
+  let s = raw
+    .replace(/___/g, " — ")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  s = s.replace(/\(\s*/g, "(").replace(/\s*\)/g, ")");
+  s = s.replace(/\b\w/g, (c) => c.toUpperCase());
+  return s;
+}
+
+// Keyword-matched, generic-but-practical advisory copy per disease family.
+// Not a substitute for the nuance an LLM gives, but keeps every result
+// actionable without needing a paid text-generation call.
+function buildAdvisory(rawLabel) {
+  const lower = rawLabel.toLowerCase();
+
+  if (lower.includes("healthy")) {
+    return {
+      severity: "low",
+      advisory: [
+        "No signs of disease detected — keep up your current care routine.",
+        "Water and fertilize on a regular schedule to keep the plant vigorous.",
+        "Check leaves weekly so you catch any new spots or discoloration early.",
+      ],
+    };
+  }
+
+  const rules = [
+    { k: ["rust"], tips: [
+      "Remove and destroy heavily rusted leaves to slow the spread.",
+      "Apply a sulfur- or copper-based fungicide labelled for rust.",
+      "Avoid overhead watering; keep foliage dry when possible.",
+      "Space plants out for better airflow to lower leaf humidity.",
+    ]},
+    { k: ["blight"], tips: [
+      "Remove and destroy infected leaves and stems away from the field.",
+      "Apply a copper-based or locally recommended fungicide promptly.",
+      "Water at the base instead of overhead to keep foliage dry.",
+      "Rotate crops next season to cut down soil-borne carryover.",
+    ]},
+    { k: ["spot"], tips: [
+      "Pick off and dispose of spotted leaves to reduce spread.",
+      "Apply a fungicide labelled for leaf spot diseases.",
+      "Improve airflow between plants and avoid wetting the foliage.",
+      "Mulch around the base to limit soil splashing onto leaves.",
+    ]},
+    { k: ["mildew"], tips: [
+      "Improve air circulation by spacing and pruning crowded growth.",
+      "Apply a sulfur-based or recommended fungicide at first sign.",
+      "Water at the soil line, not on the leaves.",
+      "Remove and discard the most severely affected leaves.",
+    ]},
+    { k: ["mold", "mould"], tips: [
+      "Improve ventilation and reduce humidity around the plant.",
+      "Remove affected leaves and any dropped debris nearby.",
+      "Apply a fungicide labelled for mold control if it keeps spreading.",
+    ]},
+    { k: ["mosaic", "virus", "viral"], tips: [
+      "Remove and destroy infected plants — viral infections can't be cured.",
+      "Control aphids and other sap-sucking insects that spread it.",
+      "Disinfect tools between plants to avoid spreading it further.",
+      "Use certified virus-free seed or seedlings next planting.",
+    ]},
+    { k: ["wilt"], tips: [
+      "Pull and destroy badly wilted plants to protect their neighbors.",
+      "Improve soil drainage and avoid waterlogging around the roots.",
+      "Rotate with an unrelated crop for a season or two.",
+    ]},
+    { k: ["rot"], tips: [
+      "Remove and destroy rotting tissue right away.",
+      "Improve drainage and cut back on watering.",
+      "Apply a fungicide labelled for rot if it keeps spreading.",
+    ]},
+    { k: ["scab"], tips: [
+      "Rake up and remove fallen leaves that harbor the fungus.",
+      "Apply a fungicide labelled for scab at bud break next season.",
+      "Prune to open up the canopy for better airflow.",
+    ]},
+    { k: ["hispa", "pest", "insect"], tips: [
+      "Remove and destroy visibly damaged leaves.",
+      "Protect or introduce natural predators where possible.",
+      "Apply a recommended insecticide if the infestation is heavy.",
+    ]},
+  ];
+
+  for (const rule of rules) {
+    if (rule.k.some((kw) => lower.includes(kw))) {
+      return { severity: "high", advisory: rule.tips };
+    }
+  }
+
+  return {
+    severity: "high",
+    advisory: [
+      "Isolate or mark the affected plant to track how it develops.",
+      "Remove visibly damaged leaves to reduce spread.",
+      "Confirm the exact treatment with your local agricultural extension office.",
+    ],
+  };
+}
+
+async function analyzeLeaf(previewDataUrl) {
+  const [model, labels] = await Promise.all([getModel(), getLabels()]);
+  const imgEl = await loadImageEl(previewDataUrl);
+
+  const prediction = tf.tidy(() => {
+    const tensor = tf.browser
+      .fromPixels(imgEl)
+      .resizeNearestNeighbor([224, 224])
+      .toFloat()
+      .div(tf.scalar(255))
+      .expandDims();
+    return model.predict(tensor);
+  });
+
+  const scores = await prediction.data();
+  prediction.dispose();
+
+  let bestIdx = 0;
+  for (let i = 1; i < scores.length; i++) {
+    if (scores[i] > scores[bestIdx]) bestIdx = i;
+  }
+
+  const rawLabel = labels[String(bestIdx)] ?? labels[bestIdx];
+  if (!rawLabel) throw new Error("The model returned no readable result for this image.");
+
+  const { severity, advisory } = buildAdvisory(rawLabel);
+
+  return {
+    name: cleanLabel(rawLabel),
+    confidence: Math.round(scores[bestIdx] * 100),
+    severity,
+    advisory,
+  };
 }
 
 /* ---- history persistence ----
-   Talks to a real backend (Express + MongoDB — see /leafreader-backend)
-   so history survives deployment and is scoped per anonymous device.
-
-   Change API_BASE if your backend is hosted on a different origin than
-   this frontend, e.g. "https://api.yoursite.com/api/history".
+   Stored entirely in this browser's localStorage — no backend needed.
+   Each browser keeps its own history; nothing is sent anywhere except
+   the Gemini call above.
 ===================================================================== */
-const API_BASE = "/api/history";
-
-// Every browser gets a random ID on first visit, stored in localStorage.
-// The backend only ever returns rows matching this exact ID, so one
-// person's history is never mixed with anyone else's.
-function getDeviceId() {
-  const KEY = "leafreader_device_id";
-  let id = window.localStorage.getItem(KEY);
-  if (!id) {
-    id = (window.crypto && window.crypto.randomUUID)
-      ? window.crypto.randomUUID()
-      : `dev-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    window.localStorage.setItem(KEY, id);
-  }
-  return id;
-}
+const HISTORY_KEY = "leafreader_scan_history";
 
 async function loadHistory() {
   try {
-    const deviceId = getDeviceId();
-    const res = await fetch(`${API_BASE}?deviceId=${encodeURIComponent(deviceId)}`);
-    if (!res.ok) return [];
-    const data = await res.json();
-    return (data.history || []).map((h) => ({ ...h, time: h.createdAt ? new Date(h.createdAt).getTime() : Date.now() }));
+    const raw = window.localStorage.getItem(HISTORY_KEY);
+    return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
   }
 }
 async function pushHistory(entry) {
-  const deviceId = getDeviceId();
   try {
-    const res = await fetch(API_BASE, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deviceId, entry }),
-    });
-    if (!res.ok) return [{ ...entry, time: Date.now() }];
-    const data = await res.json();
-    return (data.history || []).map((h) => ({ ...h, time: h.createdAt ? new Date(h.createdAt).getTime() : Date.now() }));
+    const existing = await loadHistory();
+    const updated = [{ ...entry, time: Date.now() }, ...existing].slice(0, 20);
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(updated));
+    return updated;
   } catch {
     return [{ ...entry, time: Date.now() }];
   }
 }
 async function clearHistoryStore() {
-  const deviceId = getDeviceId();
   try {
-    await fetch(`${API_BASE}?deviceId=${encodeURIComponent(deviceId)}`, { method: "DELETE" });
+    window.localStorage.removeItem(HISTORY_KEY);
   } catch {
     /* ignore — UI clears its own state regardless */
   }
@@ -108,7 +266,6 @@ export default function LeafReader() {
   const [errorMsg, setErrorMsg] = useState(null);
   const [history, setHistory] = useState([]);
   const fileInputRef = useRef(null);
-  const imageDataRef = useRef(null); // { base64, mediaType }
 
   useEffect(() => {
     loadHistory().then(setHistory);
@@ -127,11 +284,7 @@ export default function LeafReader() {
     setResult(null);
     setErrorMsg(null);
     const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = e.target.result;
-      setPreview(dataUrl);
-      imageDataRef.current = { base64: dataUrl.split(",")[1], mediaType: f.type || "image/jpeg" };
-    };
+    reader.onload = (e) => setPreview(e.target.result);
     reader.readAsDataURL(f);
     setStatus("Photo ready");
   }, []);
@@ -143,14 +296,13 @@ export default function LeafReader() {
   };
 
   const handleAnalyze = async () => {
-    if (!file || !imageDataRef.current) return;
+    if (!file || !preview) return;
     setAnalyzing(true);
     setStatus("Looking closely…");
     setResult(null);
     setErrorMsg(null);
     try {
-      const { base64, mediaType } = imageDataRef.current;
-      const outcome = await analyzeLeaf(base64, mediaType);
+      const outcome = await analyzeLeaf(preview);
       setResult(outcome);
       setStatus("All done!");
       const updated = await pushHistory(outcome);
@@ -170,7 +322,6 @@ export default function LeafReader() {
     setErrorMsg(null);
     setAnalyzing(false);
     setStatus("Waiting for a photo");
-    imageDataRef.current = null;
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -622,10 +773,12 @@ export default function LeafReader() {
             <div id="description">
               <h2 className="lr-section-title">Description</h2>
               <p className="lr-about">
-                "Check this leaf" sends your photo to an AI vision model, which looks at the leaf and
-                returns a real read: likely crop and disease, a confidence score, how serious it looks,
-                and practical next steps — not a canned example. Each result is saved to your scan
-                history automatically so you can track what's come up over time.
+                "Check this leaf" runs your photo through an open-source crop-disease classifier
+                entirely on your own device using TensorFlow.js — no server, no API key, and after
+                the model's first download, no internet connection needed either. It returns a real
+                read (likely crop and disease, plus a confidence score), which Leaf Reader turns into
+                a severity rating and practical next steps. Each result is saved to your scan history
+                automatically so you can track what's come up over time.
               </p>
               <p className="lr-about">
                 It's still a prototype: there's no reliable, verified dataset of Indian crop and leaf
